@@ -14,6 +14,9 @@ async function getEmailSettings(KV) {
     triggers: [24, 12, 6, 1],
     sendMode: 'important',
     fromEmail: 'onboarding@resend.dev',
+    channels: { email: true, wechat: false },
+    wxUids: [],
+    wxTopicIds: [],
     sentNotifications: {}
   };
 }
@@ -40,6 +43,84 @@ async function sendEmail(env, settings, subject, htmlContent) {
     console.error('Send email error:', e);
     return false;
   }
+}
+
+// 微信推送（WxPusher）是可选的第二通道。AppToken 只从环境变量读取；
+// UID / Topic 优先使用页面保存到 KV 的配置，留空时回退到环境变量。
+function wxList(value) {
+  if (Array.isArray(value)) return value.map((v) => String(v).trim()).filter(Boolean);
+  return String(value || '').split(/[\s,，]+/).filter(Boolean);
+}
+
+function wxTopicIds(value) {
+  const nums = wxList(value).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+  return [...new Set(nums)].slice(0, 5);
+}
+
+function getWxTargets(env, settings) {
+  settings = settings || {};
+  const uiUids = wxList(settings.wxUids);
+  const uiTopics = wxTopicIds(settings.wxTopicIds);
+  // 页面配置优先；留空时沿用环境变量，兼容只配环境变量的部署方式
+  return {
+    appToken: env.WXPUSHER_APP_TOKEN || '',
+    uids: uiUids.length > 0 ? uiUids : wxList(env.WXPUSHER_UIDS),
+    topicIds: uiTopics.length > 0 ? uiTopics : wxTopicIds(env.WXPUSHER_TOPIC_IDS)
+  };
+}
+
+function wxConfigured(env, settings) {
+  const targets = getWxTargets(env, settings);
+  return !!targets.appToken && (targets.uids.length > 0 || targets.topicIds.length > 0);
+}
+
+async function sendWxPusher(env, content, summary, settings) {
+  const targets = getWxTargets(env, settings);
+  if (!targets.appToken) return { ok: false, error: '未配置 WXPUSHER_APP_TOKEN 环境变量' };
+  if (targets.uids.length === 0 && targets.topicIds.length === 0) {
+    return { ok: false, error: '未配置微信接收人：请在通知设置中填写 UID/Topic，或配置环境变量' };
+  }
+  const body = {
+    appToken: targets.appToken,
+    content,
+    contentType: 2,
+    summary: String(summary || '').slice(0, 100),
+    verifyPayType: 0
+  };
+  if (targets.uids.length > 0) body.uids = targets.uids;
+  if (targets.topicIds.length > 0) body.topicIds = targets.topicIds;
+  if (env.APP_URL) body.url = env.APP_URL;
+  try {
+    const res = await fetch('https://wxpusher.zjiecode.com/api/send/message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.code !== 1000) {
+      return { ok: false, error: data.msg || ('WxPusher 返回异常（HTTP ' + res.status + '）') };
+    }
+    // code 1000 仅表示 WxPusher 已受理发送任务，不代表接收端一定送达
+    return { ok: true };
+  } catch (e) {
+    console.error('Send WxPusher error:', e);
+    return { ok: false, error: '调用 WxPusher 失败' };
+  }
+}
+
+// 通知通道开关；旧数据没有 channels 字段时保持原有行为（仅邮件）
+function getChannels(settings) {
+  if (!settings.channels) return { email: true, wechat: false };
+  return {
+    email: settings.channels.email !== false,
+    wechat: settings.channels.wechat === true
+  };
+}
+
+// 发送标记兼容旧格式：以前直接存时间戳，表示邮件已发送
+function sentEntry(value) {
+  if (value && typeof value === 'object') return value;
+  return value ? { email: value } : {};
 }
 
 function formatRemainingTime(ms) {
@@ -127,19 +208,46 @@ function createEmailHtml(task, remainingMs) {
   `;
 }
 
+function createPushHtml(items, title, note) {
+  const rows = items.map((item) => {
+    const task = item.task;
+    const deadline = new Date(taskDeadline(task));
+    const targetUrl = safeHttpUrl(task.targetUrl);
+    const button = targetUrl
+      ? `<a href="${escapeHtml(targetUrl)}" target="_blank" style="display:inline-block;margin-top:10px;background:#52c41a;color:#ffffff;padding:9px 18px;border-radius:6px;text-decoration:none;font-size:14px;font-weight:600;">去签到 →</a>`
+      : '';
+    return `
+      <div style="border:1px solid #e8ecf2;border-radius:10px;padding:14px 16px;margin-top:12px;">
+        <div style="font-size:13px;color:#8c8c8c;">任务</div>
+        <div style="font-size:17px;font-weight:600;color:#1f2329;margin-top:2px;">${escapeHtml(task.name)}${task.importance === 'important' ? ' ⭐' : ''}</div>
+        <div style="font-size:15px;color:#d46b08;margin-top:8px;">剩余 <strong>${formatRemainingTime(item.remaining)}</strong></div>
+        <div style="font-size:13px;color:#8c6d3f;margin-top:4px;">截止时间：${escapeHtml(deadline.toLocaleString('zh-CN'))}</div>
+        ${button}
+      </div>`;
+  }).join('');
+  return `<h3>${escapeHtml(title || '⏰ 签到提醒')}</h3>` +
+    (note ? `<p style="color:#5c6670;font-size:14px;">${note}</p>` : '') +
+    rows +
+    '<p style="color:#b0b4ba;font-size:12px;margin-top:16px;">此消息由 Checkin Watcher 自动发送。</p>';
+}
+
 async function checkAndSendNotifications(env, KV) {
-  if (!env.RESEND_API) return;
   const settings = await getEmailSettings(KV);
-  if (!settings.recipients || settings.recipients.length === 0) return;
   if (!settings.triggers || settings.triggers.length === 0) return;
+
+  // 邮件和微信各自独立判断是否可用；只配了其中一种也能正常提醒
+  const channels = getChannels(settings);
+  const canEmail = channels.email && !!env.RESEND_API && (settings.recipients || []).length > 0;
+  const canWechat = channels.wechat && wxConfigured(env, settings);
+  if (!canEmail && !canWechat) return;
 
   const tasks = await getTasks(KV);
   if (tasks.length === 0) return;
 
   const now = Date.now();
   const sentNotifications = settings.sentNotifications || {};
-  let newSent = false;
-  let notificationsToSend = [];
+  const emailQueue = [];
+  const wechatQueue = [];
 
   for (const task of tasks) {
     if (settings.sendMode === 'important' && task.importance !== 'important') continue;
@@ -148,36 +256,61 @@ async function checkAndSendNotifications(env, KV) {
     const remaining = deadline - now;
     if (remaining <= 0) continue;
 
-    // 收集所有已越过（剩余 <= 触发小时数）且未发送过的阈值并全部标记。
-    // 若只标一个，24h 标记一旦丢失（并发覆盖/发送失败），之后会以 12h 阈值补发，
-    // 用户就会在"应该 24h 提醒"时收到"还剩 12 小时"的邮件。
+    // 收集所有已越过（剩余 <= 触发小时数）的阈值。每个阈值再按通道分别判断，
+    // 这样某个通道失败时只重试该通道，不会影响另一个通道。
     const crossedKeys = [];
     for (const trigger of settings.triggers) {
       if (remaining <= trigger * 60 * 60 * 1000) {
-        const key = `${task.id}_${task.lastCheckIn}_${trigger}`;
-        if (!sentNotifications[key]) crossedKeys.push(key);
+        crossedKeys.push(`${task.id}_${task.lastCheckIn}_${trigger}`);
       }
     }
-    if (crossedKeys.length > 0) {
-      notificationsToSend.push({ task, remaining, keys: crossedKeys });
-    }
+    if (crossedKeys.length === 0) continue;
+
+    const emailKeys = canEmail ? crossedKeys.filter((key) => !sentEntry(sentNotifications[key]).email) : [];
+    const wechatKeys = canWechat ? crossedKeys.filter((key) => !sentEntry(sentNotifications[key]).wechat) : [];
+    if (emailKeys.length > 0) emailQueue.push({ task, remaining, keys: emailKeys });
+    if (wechatKeys.length > 0) wechatQueue.push({ task, remaining, keys: wechatKeys });
   }
 
-  for (const n of notificationsToSend) {
+  let changed = false;
+  const markSent = (keys, channel) => {
+    for (const key of keys) {
+      sentNotifications[key] = { ...sentEntry(sentNotifications[key]), [channel]: now };
+      changed = true;
+    }
+  };
+
+  for (const n of emailQueue) {
     const subject = `⏰ 签到提醒：${n.task.name} - 还剩 ${formatRemainingTime(n.remaining)}`;
     const html = createEmailHtml(n.task, n.remaining);
-    const ok = await sendEmail(env, settings, subject, html);
-    if (ok) {
-      for (const k of n.keys) sentNotifications[k] = now;
-      newSent = true;
-    }
+    if (await sendEmail(env, settings, subject, html)) markSent(n.keys, 'email');
   }
 
-  if (newSent) {
+  // 微信把同一轮多个到期任务合并成一条，避免连续推送刷屏。
+  // 极端情况下任务很多，按每批 20 条拆分，保证正文不超过 WxPusher 限制。
+  for (let i = 0; i < wechatQueue.length; i += 20) {
+    const batch = wechatQueue.slice(i, i + 20);
+    const summary = wechatQueue.length === 1
+      ? `⏰ 签到提醒：${batch[0].task.name} - 还剩 ${formatRemainingTime(batch[0].remaining)}`
+      : `⏰ ${wechatQueue.length} 个签到任务即将到期`;
+    const result = await sendWxPusher(env, createPushHtml(batch), summary, settings);
+    if (!result.ok) {
+      console.error('WxPusher reminder failed:', result.error);
+      break;
+    }
+    markSent(batch.flatMap((n) => n.keys), 'wechat');
+  }
+
+  if (changed) {
     // 合并写入：定时器、页面加载、签到都会触发本检查并发读改写 email_settings，
     // 整份覆盖会把并发方刚写入的标记冲掉，导致重复或错位发信。
+    // 同一个 key 内按通道合并，避免邮件与微信的并发标记互相覆盖。
     const fresh = await getEmailSettings(KV);
-    fresh.sentNotifications = { ...(fresh.sentNotifications || {}), ...sentNotifications };
+    const freshSent = fresh.sentNotifications || {};
+    for (const key of Object.keys(sentNotifications)) {
+      freshSent[key] = { ...sentEntry(freshSent[key]), ...sentEntry(sentNotifications[key]) };
+    }
+    fresh.sentNotifications = freshSent;
     await KV.put("email_settings", JSON.stringify(fresh));
   }
 }
@@ -420,7 +553,7 @@ export default {
       return new Response(JSON.stringify({ success: true }), { headers: { 'Content-Type': 'application/json' } });
     }
 
-    // 获取邮件通知设置（需要登录）
+    // 获取通知设置（需要登录）
     if (url.pathname === "/api/email-settings" && request.method === "GET") {
       if (!(await authenticate(request))) {
         return new Response(JSON.stringify({ success: false, error: "未登录" }), {
@@ -430,12 +563,22 @@ export default {
       }
       const settings = await getEmailSettings(KV);
       const { sentNotifications, ...safeSettings } = settings;
-      return new Response(JSON.stringify({ success: true, settings: safeSettings }), {
+      const envTargets = getWxTargets(env, {});
+      return new Response(JSON.stringify({
+        success: true,
+        settings: safeSettings,
+        availability: {
+          email: !!env.RESEND_API,
+          wechat: wxConfigured(env, settings),
+          wxToken: !!env.WXPUSHER_APP_TOKEN,
+          wxEnvTargets: envTargets.uids.length > 0 || envTargets.topicIds.length > 0
+        }
+      }), {
         headers: { 'Content-Type': 'application/json' }
       });
     }
 
-    // 保存邮件通知设置（需要登录）
+    // 保存通知设置（需要登录）
     if (url.pathname === "/api/email-settings" && request.method === "POST") {
       if (!(await authenticate(request))) {
         return new Response(JSON.stringify({ success: false, error: "未登录" }), {
@@ -445,11 +588,18 @@ export default {
       }
       const body = await request.json();
       const current = await getEmailSettings(KV);
+      const channelInput = body.channels || {};
+      // 旧版页面不会提交微信字段，此时保留已保存的接收人，避免被空值覆盖
+      const nextUids = body.wxUids === undefined ? (current.wxUids || []) : [...new Set(wxList(body.wxUids))].slice(0, 2000);
+      const nextTopics = body.wxTopicIds === undefined ? (current.wxTopicIds || []) : wxTopicIds(body.wxTopicIds);
       const newSettings = {
         recipients: body.recipients || [],
         triggers: body.triggers || [],
         sendMode: body.sendMode || 'important',
         fromEmail: body.fromEmail || 'onboarding@resend.dev',
+        channels: { email: channelInput.email !== false, wechat: channelInput.wechat === true },
+        wxUids: nextUids,
+        wxTopicIds: nextTopics,
         sentNotifications: current.sentNotifications || {}
       };
       await KV.put("email_settings", JSON.stringify(newSettings));
@@ -486,6 +636,42 @@ export default {
       });
     }
 
+    // 测试微信推送（需要登录）
+    if (url.pathname === "/api/test-push" && request.method === "POST") {
+      if (!(await authenticate(request))) {
+        return new Response(JSON.stringify({ success: false, error: "未登录" }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      const settings = await getEmailSettings(KV);
+      if (!wxConfigured(env, settings)) {
+        return new Response(JSON.stringify({
+          success: false,
+          error: "未配置 WxPusher：请设置 WXPUSHER_APP_TOKEN，并在通知设置中填写微信 UID/Topic"
+        }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      const now = Date.now();
+      const upcoming = (await getTasks(KV))
+        .map((task) => ({ task, remaining: taskDeadline(task) - now }))
+        .filter((item) => item.remaining > 0)
+        .sort((a, b) => a.remaining - b.remaining)
+        .slice(0, 5);
+      const content = createPushHtml(
+        upcoming,
+        '⏰ 签到提醒 - 测试推送',
+        '收到这条消息说明 WxPusher 配置成功 ✅'
+      );
+      const result = await sendWxPusher(env, content, '⏰ 签到提醒 - 测试推送', settings);
+      return new Response(JSON.stringify({ success: result.ok, error: result.error }), {
+        status: result.ok ? 200 : 400,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+
     // 主页面
     if (url.pathname === "/" || url.pathname === "/index.html") {
       const html = `<!DOCTYPE html>
@@ -495,7 +681,7 @@ export default {
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f0f2f5">
-    <meta name="description" content="签到监控看板 —— 定时签到、到期倒计时与邮件提醒">
+    <meta name="description" content="签到监控看板 —— 定时签到、到期倒计时与邮件/微信提醒">
     <title>签到监控看板</title>
     <script>
         // 在首屏绘制前应用主题，避免深色模式下出现白屏闪烁
@@ -876,10 +1062,10 @@ export default {
         </div>
     </div>
 
-    <!-- 邮件通知设置 -->
+    <!-- 通知设置 -->
     <div class="card" id="emailCard">
     <h2 id="emailSectionHeader" class="collapse-header locked" role="button" tabindex="0" aria-expanded="false" aria-controls="emailSectionBody" aria-disabled="true">
-        <span id="emailTitle">🔒 登录后可配置邮件通知</span>
+        <span id="emailTitle">🔒 登录后可配置通知</span>
         <span id="emailSectionArrow" class="collapse-arrow">▶</span>
     </h2>
     <div id="emailSectionBody" class="collapse-body" style="max-height: 0;">
@@ -900,6 +1086,24 @@ export default {
                 </div>
             </div>
             <div class="form-group" style="grid-column: 1 / -1;">
+                <label>通知方式（可同时开启）</label>
+                <div class="inline-group" style="margin-top: 4px;">
+                    <label><input type="checkbox" id="channelEmail" checked style="width:16px;height:16px;cursor:pointer;accent-color:var(--primary);"> 📧 邮件</label>
+                    <label><input type="checkbox" id="channelWechat" style="width:16px;height:16px;cursor:pointer;accent-color:var(--primary);"> 💬 微信（WxPusher）</label>
+                </div>
+                <span class="hint" id="channelHint">AppToken 在 Worker 环境变量中配置；UID / Topic 可在下方直接填写。</span>
+            </div>
+            <div class="form-group" style="grid-column: 1 / -1;">
+                <label>微信接收人 UID（多个用英文逗号分隔）</label>
+                <input type="text" id="wxUids" placeholder="UID_xxx, UID_yyy" autocomplete="off">
+                <span class="hint">留空时使用 Worker 环境变量 WXPUSHER_UIDS。UID 保存在 KV 中，仅登录管理员可见。</span>
+            </div>
+            <div class="form-group" style="grid-column: 1 / -1;">
+                <label>WxPusher Topic ID（可选，多个用英文逗号分隔）</label>
+                <input type="text" id="wxTopicIds" placeholder="123, 456" autocomplete="off">
+                <span class="hint">用于向主题订阅者群发；留空时使用环境变量 WXPUSHER_TOPIC_IDS。</span>
+            </div>
+            <div class="form-group" style="grid-column: 1 / -1;">
                 <label>发送时机（剩余小时数触发通知，可添加多项）</label>
                 <div id="triggerList"></div>
                 <button class="btn-add-trigger" onclick="addTriggerRow()">+ 添加触发时间</button>
@@ -909,6 +1113,9 @@ export default {
             </div>
             <div class="form-group" style="margin-bottom: 0;">
                 <button class="btn btn-action-secondary btn-block" id="emailTestBtn" onclick="testEmail()">测试邮件</button>
+            </div>
+            <div class="form-group" style="margin-bottom: 0;">
+                <button class="btn btn-action-secondary btn-block" id="pushTestBtn" onclick="testPush()">测试微信推送</button>
             </div>
             <div class="form-group" style="margin-bottom: 0;">
                 <div id="emailStatus" class="email-status" style="margin-top: 0;"></div>
@@ -1005,6 +1212,7 @@ export default {
     var tasks = [];
     var timerInterval = null;
     var authToken = localStorage.getItem('authToken') || null;
+    var emailAvailability = {};
     var selectedTasks = new Set();
     var isBatchChecking = false;
     var pendingCheckins = new Set();
@@ -1159,7 +1367,7 @@ export default {
             if (emailHeader) {
                 emailHeader.classList.remove('locked');
                 emailHeader.setAttribute('aria-disabled', 'false');
-                document.getElementById('emailTitle').textContent = '📧 邮件通知设置';
+                document.getElementById('emailTitle').textContent = '📧 通知设置';
             }
         } else {
             loginBtn.textContent = '🔐 登录';
@@ -1186,7 +1394,7 @@ export default {
                 emailHeader.classList.add('locked');
                 emailHeader.setAttribute('aria-disabled', 'true');
                 emailHeader.setAttribute('aria-expanded', 'false');
-                document.getElementById('emailTitle').textContent = '🔒 登录后可配置邮件通知';
+                document.getElementById('emailTitle').textContent = '🔒 登录后可配置通知';
                 document.getElementById('emailSectionBody').style.maxHeight = '0';
                 document.getElementById('emailSectionArrow').classList.remove('open');
             }
@@ -2262,6 +2470,11 @@ export default {
         el.className = 'email-status' + (type ? ' ' + type : '');
     }
 
+    function setChannelHint(text) {
+        var el = document.getElementById('channelHint');
+        if (el) el.textContent = text;
+    }
+
     async function loadEmailSettings() {
         try {
             var res = await authFetch(BASE_URL + '/api/email-settings');
@@ -2271,6 +2484,22 @@ export default {
             var s = data.settings;
             document.getElementById('emailRecipients').value = (s.recipients || []).join(', ');
             document.getElementById('emailFrom').value = s.fromEmail || 'onboarding@resend.dev';
+            document.getElementById('wxUids').value = (s.wxUids || []).join(', ');
+            document.getElementById('wxTopicIds').value = (s.wxTopicIds || []).join(', ');
+            var channels = s.channels || { email: true, wechat: false };
+            document.getElementById('channelEmail').checked = channels.email !== false;
+            document.getElementById('channelWechat').checked = channels.wechat === true;
+            var avail = data.availability || {};
+            emailAvailability = avail;
+            var hints = [];
+            if (!avail.email) hints.push('服务端未配置 RESEND_API，邮件不会发送');
+            if (!avail.wechat) {
+                if (!avail.wxToken) hints.push('服务端未配置 WXPUSHER_APP_TOKEN，微信不会发送');
+                else if (!(s.wxUids || []).length && !(s.wxTopicIds || []).length && !avail.wxEnvTargets) {
+                    hints.push('微信缺少接收人：请填写 UID/Topic，或配置 WXPUSHER_UIDS');
+                }
+            }
+            setChannelHint(hints.length ? hints.join('；') : '服务端通道已就绪，保存后可点击下方按钮测试。');
             setTriggersToUI(s.triggers);
             var modeRadios = document.getElementsByName('sendMode');
             for (var i = 0; i < modeRadios.length; i++) {
@@ -2279,7 +2508,7 @@ export default {
             setEmailStatus('');
             refreshEmailBodyHeight();
         } catch (e) {
-            console.error('加载邮件设置失败', e);
+            console.error('加载通知设置失败', e);
         }
     }
 
@@ -2287,8 +2516,22 @@ export default {
         if (!authToken) { showToast('请先登录', 'error'); return; }
         var recipientsStr = document.getElementById('emailRecipients').value.trim();
         var recipients = recipientsStr.split(',').map(function(s) { return s.trim(); }).filter(function(s) { return s; });
-        if (recipients.length === 0) {
-            setEmailStatus('⚠️ 请至少填写一个接收邮箱', 'error');
+        var channels = {
+            email: document.getElementById('channelEmail').checked,
+            wechat: document.getElementById('channelWechat').checked
+        };
+        var wxUids = document.getElementById('wxUids').value.split(/[,，\s]+/).map(function(s) { return s.trim(); }).filter(function(s) { return s; });
+        var wxTopicIds = document.getElementById('wxTopicIds').value.split(/[,，\s]+/).map(Number).filter(function(n) { return Number.isInteger(n) && n > 0; });
+        if (!channels.email && !channels.wechat) {
+            setEmailStatus('⚠️ 请至少选择一种通知方式', 'error');
+            return;
+        }
+        if (channels.email && recipients.length === 0) {
+            setEmailStatus('⚠️ 已开启邮件通知，请至少填写一个接收邮箱', 'error');
+            return;
+        }
+        if (channels.wechat && wxUids.length === 0 && wxTopicIds.length === 0 && !emailAvailability.wxEnvTargets) {
+            setEmailStatus('⚠️ 已开启微信通知，请填写 UID/Topic，或配置 WXPUSHER_UIDS 环境变量', 'error');
             return;
         }
         var triggers = getTriggersFromUI();
@@ -2305,12 +2548,12 @@ export default {
             var res = await authFetch(BASE_URL + '/api/email-settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ recipients: recipients, triggers: triggers, sendMode: sendMode, fromEmail: fromEmail })
+                body: JSON.stringify({ recipients: recipients, triggers: triggers, sendMode: sendMode, fromEmail: fromEmail, channels: channels, wxUids: wxUids, wxTopicIds: wxTopicIds })
             });
             var data = await res.json();
             if (data.success) {
                 setEmailStatus('✅ 设置已保存', 'success');
-                showToast('邮件设置已保存', 'success');
+                showToast('通知设置已保存', 'success');
             } else {
                 setEmailStatus('⚠️ 保存失败', 'error');
             }
@@ -2338,6 +2581,26 @@ export default {
             setEmailStatus('⚠️ 网络错误', 'error');
         } finally {
             if (btn) { btn.disabled = false; btn.textContent = '测试邮件'; }
+        }
+    }
+
+    async function testPush() {
+        if (!authToken) { showToast('请先登录', 'error'); return; }
+        setEmailStatus('⏳ 正在发送测试推送...');
+        var btn = document.getElementById('pushTestBtn');
+        if (btn) { btn.disabled = true; btn.textContent = '发送中...'; }
+        try {
+            var res = await authFetch(BASE_URL + '/api/test-push', { method: 'POST' });
+            var data = await res.json();
+            if (data.success) {
+                setEmailStatus('✅ 测试推送已提交，请查看微信', 'success');
+            } else {
+                setEmailStatus('⚠️ ' + (data.error || '推送失败，请检查 WxPusher 配置'), 'error');
+            }
+        } catch (e) {
+            setEmailStatus('⚠️ 网络错误', 'error');
+        } finally {
+            if (btn) { btn.disabled = false; btn.textContent = '测试微信推送'; }
         }
     }
 
